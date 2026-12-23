@@ -1287,7 +1287,7 @@ class RdkafkaGroupInputTest < Test::Unit::TestCase
       CONF
     end
 
-    # The input gets the messages once started gets a value. Its sleep before the retry of a full buffer
+    # The input gets the messages once started gets a value. Its first sleep before the retry of a full buffer
     # lasts until Fluentd stops and wakes the thread up. Returns the queue that gets a value for that sleep.
     def stub_consumer_and_retry_sleep(input, payloads, started)
       messages = payloads.each_with_index.map { |payload, i|
@@ -1295,11 +1295,22 @@ class RdkafkaGroupInputTest < Test::Unit::TestCase
       }
       stub(input).setup_consumer { StartedConsumer.new(messages, started) }
       retrying = Queue.new
-      stub(input).sleep { |_sec|
+      stub(input).sleep { |sec|
+        next Kernel.sleep(sec) if input.stopped?
         retrying << true
         Kernel.sleep
       }
       retrying
+    end
+
+    # Calls the block before each message is parsed again for a retry
+    def before_rebuild(input, message_count)
+      parser = input.instance_variable_get(:@parser_proc)
+      parses = 0
+      input.instance_variable_set(:@parser_proc, Proc.new { |msg, &block|
+        yield if (parses += 1) > message_count
+        parser.call(msg, &block)
+      })
     end
 
     def test_records_waiting_to_retry_full_buffer_are_emitted_when_fluentd_stops
@@ -1321,12 +1332,7 @@ class RdkafkaGroupInputTest < Test::Unit::TestCase
       started = Queue.new
       retrying = stub_consumer_and_retry_sleep(input, payloads, started)
       # Like the rebuild of a large batch, take a while to build the records again before the retry
-      parser = input.instance_variable_get(:@parser_proc)
-      parses = 0
-      input.instance_variable_set(:@parser_proc, Proc.new { |msg, &block|
-        sleep 0.2 if (parses += 1) > payloads.size
-        parser.call(msg, &block)
-      })
+      before_rebuild(input, payloads.size) { sleep 0.2 }
 
       agent.start
       begin
@@ -1370,6 +1376,11 @@ class RdkafkaGroupInputTest < Test::Unit::TestCase
         payloads = %w[a b c]
         started = Queue.new
         retrying = stub_consumer_and_retry_sleep(input, payloads, started)
+        # The retry after shutdown comes once the outputs have made room
+        before_rebuild(input, payloads.size) do
+          timeout_at = Fluent::Clock.now + 5
+          sleep 0.01 until !input.shutdown? || output.buffer.storable? || Fluent::Clock.now > timeout_at
+        end
 
         agent.start
         begin
@@ -1398,6 +1409,44 @@ class RdkafkaGroupInputTest < Test::Unit::TestCase
 
         assert_equal(payloads, written.filter_map { |record| record['message'] })
       end
+    end
+
+    data("the buffer is still full before shutdown starts" => 0,
+         "the buffer is still full while shutdown waits" => 0.2)
+    def test_full_buffer_is_retried_once_after_shutdown_returns(rebuild_seconds)
+      agent = configure_agent(<<~CONF)
+        <buffer tag>
+          @type memory
+          flush_mode interval
+          flush_interval 60s
+        </buffer>
+      CONF
+      input = agent.inputs.first
+      output = agent.outputs.first
+
+      started = Queue.new
+      retrying = stub_consumer_and_retry_sleep(input, %w[a], started)
+      before_rebuild(input, 1) { sleep rebuild_seconds }
+
+      agent.start
+      begin
+        # The flush at shutdown takes long enough for more than one retry
+        stub.proxy(output).before_shutdown { sleep 1.2 }
+        # Nothing makes room in this buffer. Note for each emit whether the input has shut down.
+        emits = []
+        stub(output).emit_events { |_tag, _es|
+          emits << input.shutdown?
+          raise Fluent::Plugin::Buffer::BufferOverflowError, "buffer space has too many data"
+        }
+        started << true
+        assert_true retrying.pop(timeout: 10)
+      ensure
+        started.close
+        agent.shutdown
+      end
+
+      # The first emit, the retry that shutdown waits for, and the one after it
+      assert_equal([false, false, true], emits)
     end
 
     data("the thread sleeps before it connects again" => false,
